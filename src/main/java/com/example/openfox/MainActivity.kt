@@ -85,6 +85,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                                 AppState.startService(this@MainActivity)
+                                AppState.rebindNotificationListener(this@MainActivity)
                                 if (AppState.checkPermissions(this@MainActivity).overlayEnabled) {
                                     FloatingWindowManager.show(this@MainActivity)
                                 }

@@ -51,6 +51,7 @@ class MainScreenActivity : ComponentActivity() {
                                 }
                                 // 启动服务
                                 AppState.startService(this)
+                                AppState.rebindNotificationListener(this)
                                 // 显示悬浮窗
                                 if (AppState.checkPermissions(this).overlayEnabled) {
                                     FloatingWindowManager.show(this)

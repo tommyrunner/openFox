@@ -10,7 +10,6 @@ import android.util.Log
 import com.example.openfox.R
 import com.example.openfox.config.AIConfigManager
 import com.example.openfox.config.ChatAppConfig
-import com.example.openfox.config.TTSConfigManager
 import com.example.openfox.manager.AIService
 import com.example.openfox.manager.AppState
 import com.example.openfox.manager.DebounceManager
@@ -25,22 +24,19 @@ import kotlinx.coroutines.launch
 import java.util.regex.Pattern
 
 /**
- * 消息通知监听服务
+ * 消息内容清理工具
  *
- * Android NotificationListenerService 实现
- * 监听系统通知，拦截聊天应用的消息
- * 根据配置决定是否触发 AI 回复或 TTS 播报
+ * 用于从通知文本中提取干净的对话内容
+ * 处理微信等应用通知中的前缀（如 [2条]、发送者名字等）
  */
 object MessageCleaner {
-    // 匹配通知数量前缀，如 [2条] [3条通知]
     private val notificationCountPattern = Pattern.compile("^\\[\\d+条?\\]\\s*")
-    // 匹配发送者前缀，如 "浪哥明:" "浪哥明: " "浪哥明："
     private val senderPrefixPattern = Pattern.compile("^[^:：]+[:：]\\s*")
 
     /**
      * 清理消息内容
-     * 1. 去除通知数量前缀
-     * 2. 去除发送者前缀
+     * 1. 去除通知数量前缀（如 [2条]、[3条通知]）
+     * 2. 去除发送者前缀（如 "浪哥明:"、"浪哥明："）
      */
     fun cleanMessageContent(content: String): String {
         var cleaned = notificationCountPattern.matcher(content).replaceFirst("")
@@ -59,63 +55,82 @@ object MessageCleaner {
 /**
  * 通知监听服务
  *
- * 核心职责：
- * 1. 监听已选聊天应用的通知
- * 2. 根据白名单/黑名单过滤消息
- * 3. 调用 AI 生成回复
- * 4. 控制 TTS 语音播报
+ * 核心功能：
+ * 1. 监听系统通知，拦截聊天应用的消息
+ * 2. 根据配置过滤消息（黑名单/白名单）
+ * 3. 调用 AI 生成回复或触发 TTS 语音播报
+ *
+ * 工作机制：
+ * - NotificationListenerService 由系统管理，当通知访问权限开启时自动绑定
+ * - 通过 onListenerConnected/onListenerDisconnected 追踪连接状态
+ * - 使用 rebindNotificationListener() 主动触发服务重新绑定，解决系统绑定延迟问题
  */
 class NotificationService : NotificationListenerService() {
 
-    // 用于协程作用域，在 IO 线程处理耗时操作
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    companion object {
+        private const val TAG = "NotificationService"
+    }
+
+    /**
+     * NotificationListener 连接成功回调
+     * 同步服务运行状态，初始化存储和防抖管理器
+     */
     override fun onListenerConnected() {
         super.onListenerConnected()
+        AppState.setServiceRunning(true)
+        AppState.setNotificationListenerConnected(true)
         MessageStorage.init(this)
         DebounceManager.init(this)
-        Log.d("notify", "NotificationListener connected")
+        Log.i(TAG, "NotificationListener connected")
+    }
+
+    /**
+     * NotificationListener 断开连接回调
+     * 更新服务运行状态
+     */
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        AppState.setServiceRunning(false)
+        AppState.setNotificationListenerConnected(false)
+        Log.w(TAG, "NotificationListener disconnected")
     }
 
     /**
      * 通知 posted 时的回调
-     * 这是消息拦截的入口点
+     *
+     * @param sbn 被发布的状态栏通知
      */
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        // 服务未运行则忽略
         if (!AppState.isServiceRunning.value) {
             return
         }
 
         val pkg = sbn.packageName
-        Log.d("notify", "package=$pkg")
-
-        val selectedPackages = ChatAppConfig.getSelectedPackages()
-
-        // 忽略自己的通知
         if (pkg == this.packageName) {
             return
         }
 
-        // 判断应用类型并分别处理
+        val notification = sbn.notification
+        val extras: Bundle = notification.extras
+        val title = extras.getString(Notification.EXTRA_TITLE)
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)
+
+        val selectedPackages = ChatAppConfig.getSelectedPackages()
         val isKnownChatApp = ChatAppConfig.isKnownChatApp(pkg)
         val isSelectedChatApp = selectedPackages.contains(pkg)
 
         when {
-            // 已选择的聊天应用
             isSelectedChatApp -> {
-                processChatAppMessage(pkg, sbn)
+                processChatAppMessage(pkg, title, text)
             }
-            // 已知的聊天应用但未选择
             isKnownChatApp -> {
-                Log.d("notify", "Known chat app but not selected, ignoring: $pkg")
+                // 已知聊天应用但未选择，忽略
             }
-            // 其他应用（系统消息）
             else -> {
                 if (ChatAppConfig.isSystemMessageEnabled()) {
-                    processSystemMessage(pkg, sbn)
-                } else {
-                    Log.d("notify", "System messages disabled, ignoring: $pkg")
+                    processSystemMessage(pkg, title, text)
                 }
             }
         }
@@ -131,28 +146,24 @@ class NotificationService : NotificationListenerService() {
 
     /**
      * 处理系统消息（来自非聊天应用的通知）
+     *
+     * @param packageName 包名
+     * @param title 通知标题
+     * @param text 通知正文
      */
-    private fun processSystemMessage(packageName: String, sbn: StatusBarNotification) {
+    private fun processSystemMessage(packageName: String, title: String?, text: CharSequence?) {
         if (!AppState.isServiceRunning.value) {
             return
         }
-
-        val notification = sbn.notification
-        val extras: Bundle = notification.extras
-
-        val title = extras.getString(Notification.EXTRA_TITLE)
-        val text = extras.getCharSequence(Notification.EXTRA_TEXT)
 
         val sender = title ?: getAppDisplayName(packageName)
         val rawContent = text?.toString() ?: ""
         val content = MessageCleaner.cleanMessageContent(rawContent)
 
         if (content.isNotBlank()) {
-            Log.d("notify", "System message from $sender: $content")
             MessageStorage.addMessage(this, packageName, sender, content)
             MessageState.setMessage(sender, content, packageName, MessageSource.SYSTEM)
 
-            // 根据防抖配置决定处理时机
             if (DebounceManager.isEnabled()) {
                 DebounceManager.onMessageReceived(packageName, sender)
                 DebounceManager.processAfterDelay { pkg, senderName ->
@@ -166,21 +177,15 @@ class NotificationService : NotificationListenerService() {
 
     /**
      * 处理聊天应用消息
-     * 从通知中提取发送者和内容，调用 processIncomingMessage
+     *
+     * @param packageName 包名
+     * @param title 通知标题（通常为发送者）
+     * @param text 通知正文（消息内容）
      */
-    private fun processChatAppMessage(packageName: String, sbn: StatusBarNotification) {
+    private fun processChatAppMessage(packageName: String, title: String?, text: CharSequence?) {
         if (!AppState.isServiceRunning.value) {
             return
         }
-
-        val notification = sbn.notification
-        val extras: Bundle = notification.extras
-
-        val title = extras.getString(Notification.EXTRA_TITLE)
-        val text = extras.getCharSequence(Notification.EXTRA_TEXT)
-
-        Log.d("notify", "title=$title")
-        Log.d("notify", "text=$text")
 
         val sender = title ?: getAppDisplayName(packageName)
         val rawContent = text?.toString() ?: ""
@@ -194,13 +199,14 @@ class NotificationService : NotificationListenerService() {
     /**
      * 处理接收到的消息
      * 包含黑名单/白名单过滤逻辑
+     *
+     * @param sender 发送者名称
+     * @param content 消息内容
+     * @param packageName 应用包名
      */
     private fun processIncomingMessage(sender: String, content: String, packageName: String) {
-        Log.d("notify", "Processing message from $sender ($packageName): $content")
-
         // 黑名单检查
         if (ChatAppConfig.isInBlacklist(sender)) {
-            Log.d("notify", "Message from $sender is in blacklist, ignoring")
             return
         }
 
@@ -208,16 +214,13 @@ class NotificationService : NotificationListenerService() {
         if (ChatAppConfig.isWhitelistEnabled()) {
             val whitelistSender = ChatAppConfig.getWhitelistSender()
             if (sender != whitelistSender) {
-                Log.d("notify", "Whitelist enabled, $sender is not the whitelisted sender, ignoring")
                 return
             }
         }
 
-        // 存储消息并更新 UI 状态
         MessageStorage.addMessage(this, packageName, sender, content)
         MessageState.setMessage(sender, content, packageName, MessageSource.CHAT_APP)
 
-        // 根据防抖配置决定处理时机
         if (DebounceManager.isEnabled()) {
             DebounceManager.onMessageReceived(packageName, sender)
             DebounceManager.processAfterDelay { pkg, senderName ->
@@ -233,6 +236,9 @@ class NotificationService : NotificationListenerService() {
      * 根据 AI 配置决定：
      * - 有 AI 配置：调用 AI 生成回复
      * - 无 AI 配置但有 TTS：直接 TTS 播报消息内容
+     *
+     * @param packageName 包名
+     * @param sender 发送者名称
      */
     private fun processAiForMessage(packageName: String, sender: String) {
         if (!AppState.isServiceRunning.value) {
@@ -242,19 +248,17 @@ class NotificationService : NotificationListenerService() {
         val hasAiConfig = AIConfigManager.isEnabled && AIConfigManager.isConfigured()
 
         if (hasAiConfig) {
-            // 有 AI 配置，生成智能回复
             serviceScope.launch {
                 try {
                     val context = MessageStorage.getChatContext(packageName, sender)
                     val reply = AIService.generateReplyWithContext(sender, context)
                     handleAiReply(packageName, sender, reply)
                 } catch (e: Exception) {
-                    Log.e("notify", "Error generating AI reply", e)
+                    Log.e(TAG, "Error generating AI reply", e)
                     handleTtsOnly(packageName, sender)
                 }
             }
         } else {
-            // 无 AI 配置，检查是否需要 TTS 播报
             handleTtsOnly(packageName, sender)
         }
     }
@@ -262,13 +266,15 @@ class NotificationService : NotificationListenerService() {
     /**
      * 仅 TTS 播报（无 AI 时）
      * 直接播报「名字:内容」格式
+     *
+     * @param packageName 包名
+     * @param sender 发送者名称
      */
     private fun handleTtsOnly(packageName: String, sender: String) {
         if (!AppState.isServiceRunning.value) {
             return
         }
 
-        // 检查 TTS 是否开启
         if (!AIConfigManager.isTtsEnabled) {
             return
         }
@@ -283,20 +289,20 @@ class NotificationService : NotificationListenerService() {
     /**
      * 处理 AI 回复
      * 存储回复、显示通知、TTS 播报
+     *
+     * @param packageName 包名
+     * @param sender 发送者名称
+     * @param reply AI 回复内容
      */
     private fun handleAiReply(packageName: String, sender: String, reply: String) {
         if (!AppState.isServiceRunning.value) {
             return
         }
 
-        // 更新存储和 UI 状态
         MessageStorage.updateAiReply(this, packageName, sender, reply)
         MessageState.updateAiReply(reply)
-
-        // 显示 AI 回复通知
         showAiReplyNotification(sender, reply)
 
-        // TTS 播报（如已开启自动播放）
         if (AIConfigManager.isTtsEnabled && AIConfigManager.isTtsAutoPlay) {
             XunFeiTTS.speak(reply)
         }
@@ -304,6 +310,9 @@ class NotificationService : NotificationListenerService() {
 
     /**
      * 显示 AI 回复通知
+     *
+     * @param sender 发送者名称
+     * @param reply AI 回复内容
      */
     private fun showAiReplyNotification(sender: String, reply: String) {
         val manager = getSystemService(NotificationManager::class.java)
